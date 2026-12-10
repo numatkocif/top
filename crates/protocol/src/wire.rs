@@ -9,7 +9,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u16 = 1;
-pub const ALPN: &[u8] = b"proxy-v1";
 pub const MAX_CONTROL_FRAME: usize = 65_536;
 const MAX_DATAGRAM: usize = 65_535;
 

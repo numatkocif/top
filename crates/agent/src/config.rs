@@ -3,7 +3,7 @@ use proxy_protocol::Policy;
 use serde::Deserialize;
 use std::{
     fs,
-    net::{IpAddr, Ipv6Addr},
+    net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -52,7 +52,7 @@ pub struct Upgrade {
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub address: String,
-    pub server_name: String,
+    pub proxy: Option<String>,
     pub ca_file: Option<PathBuf>,
     pub registration_key_file: Option<PathBuf>,
     #[serde(default)]
@@ -72,48 +72,26 @@ pub fn local_state_path() -> Option<PathBuf> {
         .map(|home| home.join(".top-relay"))
 }
 
-fn enrollment_endpoint(endpoint: &str) -> Result<(String, String)> {
-    let (host, port) = endpoint
-        .rsplit_once(':')
-        .context("expected host:port or [IPv6]:port for node endpoint")?;
-    let port: u16 = port.parse().context("invalid node port")?;
-    ensure!(port != 0, "invalid node port");
-    if let Some(host) = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-    {
-        let ip: Ipv6Addr = host.parse().context("invalid node IPv6 address")?;
-        ensure!(!ip.is_unspecified(), "unspecified node IPv6 address");
-        return Ok((format!("[{ip}]:{port}"), ip.to_string()));
+pub fn managed_config(endpoint: &str, proxy: Option<&str>) -> Result<String> {
+    endpoint_config(endpoint, proxy, MANAGED_DATA)
+}
+
+pub fn endpoint_config(endpoint: &str, proxy: Option<&str>, data_dir: &str) -> Result<String> {
+    let address = proxy_protocol::tunnel::validate_endpoint(endpoint)?;
+    let mut raw = format!(
+        "[node]\naddress = {:?}\nopen_enrollment = true\n",
+        address.as_str()
+    );
+    if let Some(proxy) = proxy {
+        let proxy = proxy_protocol::tunnel::validate_proxy(proxy)?;
+        raw.push_str(&format!("proxy = {:?}\n", proxy.as_str()));
     }
-    ensure!(
-        !host.contains(':'),
-        "IPv6 node addresses must be in brackets"
-    );
-    let name = rustls::pki_types::ServerName::try_from(host).context("invalid node host")?;
-    ensure!(
-        !matches!(name, rustls::pki_types::ServerName::IpAddress(ip)
-            if IpAddr::from(ip).is_unspecified()),
-        "unspecified node IP address"
-    );
-    let host = host.to_ascii_lowercase();
-    Ok((format!("{host}:{port}"), host))
-}
-
-pub fn managed_config(endpoint: &str) -> Result<String> {
-    endpoint_config(endpoint, MANAGED_DATA)
-}
-
-pub fn endpoint_config(endpoint: &str, data_dir: &str) -> Result<String> {
-    let (address, server_name) = enrollment_endpoint(endpoint)?;
-    Ok(format!(
-        "[node]\naddress = {address:?}\nserver_name = {server_name:?}\nopen_enrollment = true\n\n[device]\ndata_dir = {data_dir:?}\n"
-    ))
+    raw.push_str(&format!("\n[device]\ndata_dir = {data_dir:?}\n"));
+    Ok(raw)
 }
 
 pub fn default_config_path() -> PathBuf {
     if unsafe { libc::geteuid() } != 0
-        && !crate::install::uses_systemd()
         && let Some(path) = local_state_path().map(|dir| dir.join(LOCAL_CONFIG))
         && path.symlink_metadata().is_ok()
     {
@@ -198,8 +176,11 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path).context("read relay configuration")?;
         // A TOML decoder error can include raw input lines. Never log the input.
-        let mut cfg: Self =
-            toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid relay configuration"))?;
+        let mut cfg: Self = toml::from_str(&raw).map_err(|_| {
+            anyhow::anyhow!(
+                "invalid relay configuration; use a wss:// node address and current TOML fields"
+            )
+        })?;
         let parent = path.parent().unwrap_or(Path::new("."));
         cfg.node.ca_file = cfg.node.ca_file.map(|path| parent.join(path));
         cfg.node.registration_key_file =
@@ -217,24 +198,14 @@ impl Config {
             .parse::<tracing_subscriber::filter::LevelFilter>()
             .context("invalid log level")?;
         let node = &self.node;
-        ensure!(node.address.len() <= 320, "invalid node endpoint");
-        let (host, port) = node
-            .address
-            .rsplit_once(':')
-            .context("expected host:port for node address")?;
-        ensure!(
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0),
-            "invalid node endpoint"
-        );
-        rustls::pki_types::ServerName::try_from(node.server_name.as_str())
-            .context("invalid TLS server name")?;
+        proxy_protocol::tunnel::validate_endpoint(&node.address)?;
+        if let Some(proxy) = &node.proxy {
+            proxy_protocol::tunnel::validate_proxy(proxy)?;
+        }
         if node.open_enrollment {
-            let (_, server_name) = enrollment_endpoint(&node.address)?;
             ensure!(
-                node.ca_file.is_none()
-                    && node.registration_key_file.is_none()
-                    && node.server_name == server_name,
-                "open enrollment requires public TLS for the exact node endpoint"
+                node.ca_file.is_none() && node.registration_key_file.is_none(),
+                "open enrollment requires public TLS and an automatically generated device key"
             );
         } else {
             ensure!(
@@ -307,14 +278,17 @@ impl Config {
         Ok(key.to_owned())
     }
 
-    pub fn client_quic(&self) -> Result<quinn::ClientConfig> {
-        if let Some(ca_file) = &self.node.ca_file {
-            return proxy_protocol::client_quic(ca_file);
-        }
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    pub fn tls_roots(&self) -> Result<rustls::RootCertStore> {
+        let Some(ca_file) = &self.node.ca_file else {
+            return Ok(rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            });
         };
-        proxy_protocol::client_quic_with_roots(roots)
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in proxy_protocol::read_certificates(ca_file)? {
+            roots.add(cert)?;
+        }
+        Ok(roots)
     }
 }
 
@@ -360,34 +334,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn managed_endpoints_set_matching_certificate_identity() {
-        for (input, address, server_name) in [
-            ("192.0.2.1:18888", "192.0.2.1:18888", "192.0.2.1"),
-            ("node.example:18888", "node.example:18888", "node.example"),
-            ("[2001:db8::1]:18888", "[2001:db8::1]:18888", "2001:db8::1"),
-        ] {
-            let generated = managed_config(input).unwrap();
-            let config: Config = toml::from_str(&generated).unwrap();
-            config.validate().unwrap();
-            assert_eq!(config.node.address, address);
-            assert_eq!(config.node.server_name, server_name);
-            assert!(config.node.open_enrollment);
-            assert!(config.node.ca_file.is_none());
-        }
+    fn managed_wss_config_preserves_endpoint_proxy_and_identity_directory() {
+        let endpoint = "wss://n.toptwo.online/relay";
+        let raw = managed_config(endpoint, Some("http://127.0.0.1:18080")).unwrap();
+        let config: Config = toml::from_str(&raw).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.node.address, endpoint);
+        assert_eq!(
+            config.node.proxy.as_deref().unwrap().trim_end_matches('/'),
+            "http://127.0.0.1:18080"
+        );
+        assert!(config.node.open_enrollment);
+        assert_eq!(config.device.data_dir, Path::new(MANAGED_DATA));
     }
 
     #[test]
-    fn managed_endpoints_reject_invalid_or_ambiguous_values() {
+    fn managed_wss_config_rejects_old_or_unverified_transport() {
         for endpoint in [
-            "192.0.2.1",
-            "192.0.2.1:0",
-            "192.0.2.1:65536",
-            "[node.example]:18888",
-            "2001:db8::1:18888",
-            "https://node.example:18888",
-            "node.example:18888\n",
+            "192.0.2.1:18888",
+            "ws://node.example/relay",
+            "https://node.example/relay",
+            "wss://user:secret@node.example/relay",
+            "wss://node.example/wrong",
         ] {
-            assert!(managed_config(endpoint).is_err(), "accepted {endpoint:?}");
+            assert!(
+                managed_config(endpoint, None).is_err(),
+                "accepted {endpoint:?}"
+            );
         }
+        let endpoint = "wss://node.example/relay";
+        assert!(managed_config(endpoint, Some("http://user:secret@proxy.example")).is_err());
+        assert!(managed_config(endpoint, Some("socks5://proxy.example")).is_err());
     }
 }

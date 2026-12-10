@@ -1,0 +1,118 @@
+name: Publish Top Relay v2.0.0
+
+"on":
+  push:
+    tags:
+      - v2.0.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: top-relay-v2.0.0-release
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    if: github.repository == 'numatkocif/top' && github.ref == 'refs/tags/v2.0.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the tagged release source
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Install the Linux musl compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Check the source
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Build and verify the Linux executable
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME/.cargo=/cargo"
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p top-relay
+          mkdir dist
+          asset=top-relay-linux-x86_64-musl
+          install -m 0755 target/x86_64-unknown-linux-musl/release/top-relay "dist/$asset"
+          file "dist/$asset"
+          test "$(uname -m)" = x86_64
+          if readelf -l "dist/$asset" | grep -q INTERP; then
+            echo "The release executable has a dynamic program interpreter." >&2
+            exit 1
+          fi
+          test "$("dist/$asset" --version)" = "top-relay ${GITHUB_REF_NAME#v}"
+          cd dist
+          sha256sum "$asset" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Pass the checked files to the publisher
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: top-relay-linux-x86_64-musl
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Retrieve the checked Linux files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: top-relay-linux-x86_64-musl
+          path: dist
+      - name: Publish the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" \
+            top-relay-linux-x86_64-musl SHA256SUMS \
+            --verify-tag --latest --title "Top Relay v2.0.0" --notes-file - <<'NOTES'
+          This release uses a TLS-verified WebSocket for the connection from
+          the exit device to the node. SOCKS5 clients continue to use their
+          assigned SOCKS5 endpoint with username and password authentication.
+
+          Download the static Linux x86_64 binary and `SHA256SUMS` into the same
+          directory and verify the checksum.
+
+          ```sh
+          sha256sum -c SHA256SUMS &&
+            mv top-relay-linux-x86_64-musl top-relay &&
+            chmod +x top-relay
+          ```
+
+          After verification succeeds, start the relay with your node's public
+          WSS endpoint. This example uses the first node.
+
+          ```sh
+          nohup ./top-relay run wss://n.toptwo.online/relay >> top-relay.log 2>&1 </dev/null &
+          ./top-relay --json status
+          ```
+
+          If the exit network requires HTTP CONNECT, substitute its local HTTP
+          proxy address in this launch command.
+
+          ```sh
+          nohup ./top-relay run wss://n.toptwo.online/relay --proxy http://127.0.0.1:18080 >> top-relay.log 2>&1 </dev/null &
+          ```
+
+          The relay reconnects after a network interruption. A process supervisor
+          can restart it after a crash or host reboot. Preserve the device state
+          directory when migrating an existing exit from 1.x. See the
+          [setup guide](https://github.com/numatkocif/top/blob/v2.0.0/README.md)
+          for configuration and the [WSS probe](https://github.com/numatkocif/top/blob/v2.0.0/scripts/check-wss.sh)
+          for checking direct and proxied connections.
+          NOTES

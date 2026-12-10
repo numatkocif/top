@@ -1,16 +1,14 @@
 mod policy;
 mod release;
 mod tls;
+pub mod tunnel;
 mod wire;
 
 pub use policy::{Policy, Target, canonical};
 pub use release::{LEGACY_RELAY_PROGRAM, RELAY_PROGRAM, ReleaseManifest, UpgradeOutcome};
-pub use tls::{
-    client_quic, client_quic_with_roots, read_certificates, read_private_key, server_quic,
-    server_tls,
-};
+pub use tls::{read_certificates, read_private_key, server_tls};
 pub use wire::{
-    ALPN, Control, Datagram, MAX_CONTROL_FRAME, PROTOCOL_VERSION, ProbeObservation, Register,
+    Control, Datagram, MAX_CONTROL_FRAME, PROTOCOL_VERSION, ProbeObservation, Register,
     ResolveResult, SessionRequest, SessionResult, read_frame, write_frame,
 };
 

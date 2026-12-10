@@ -27,6 +27,7 @@ use tokio::{
     sync::{Semaphore, watch},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{Registry, filter::LevelFilter, prelude::*, reload};
 use uuid::Uuid;
 static LOG_FILTER: std::sync::OnceLock<reload::Handle<LevelFilter, Registry>> =
@@ -46,7 +47,7 @@ fn set_log_level(cfg: &Config) -> Result<()> {
     about = "Authorized device egress relay"
 )]
 struct Args {
-    /// Use an explicit configuration file instead of the installed service configuration.
+    /// Use an explicit configuration file instead of the managed launch configuration.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -57,10 +58,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start for a node endpoint, or use the existing configuration in the foreground.
+    /// Start the relay in the foreground for a WSS node.
     Run {
-        /// Node host:port or [IPv6]:port for automatic setup.
+        /// Node URL such as wss://n.toptwo.online/relay.
         endpoint: Option<String>,
+        /// HTTP CONNECT proxy URL for reaching the node.
+        #[arg(long, requires = "endpoint")]
+        proxy: Option<String>,
     },
     #[command(hide = true)]
     Worker,
@@ -141,7 +145,9 @@ impl State {
         }
     }
     fn status(&self) -> Value {
-        json!({"device_id":self.id,"pid":std::process::id(),"uid":unsafe {libc::geteuid()},"fd_limit":fd_limit(),"agent_version":env!("CARGO_PKG_VERSION"),"tunnel": &*self.link.lock().unwrap(),
+        json!({"device_id":self.id,"pid":std::process::id(),"uid":unsafe {libc::geteuid()},"fd_limit":fd_limit(),"agent_version":env!("CARGO_PKG_VERSION"),
+            "transport": "wss", "node_endpoint": self.settings.borrow().node.address,
+            "via_http_connect": self.settings.borrow().node.proxy.is_some(), "tunnel": &*self.link.lock().unwrap(),
             "active_tcp":self.tcp.load(Ordering::Relaxed),"active_udp":self.udp.load(Ordering::Relaxed),
             "registrations":self.registrations.load(Ordering::Relaxed)})
     }
@@ -151,7 +157,7 @@ fn validate_assets(cfg: &Config) -> Result<()> {
     if cfg.upgrade.public_key_file.is_some() {
         upgrade::public_key(cfg)?;
     }
-    cfg.client_quic()?;
+    cfg.tls_roots()?;
     probe::Probes::new(&cfg.probe)?;
     Ok(())
 }
@@ -278,14 +284,19 @@ async fn serve(
     let (reconnect, rx) = watch::channel(0);
     let mut restart = state.restart.subscribe();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        r = local(listener,path,state.clone(),reconnect) => r?,
-        _ = transport::run(state,rx) => (),
-        _ = restart.changed() => (),
-        _ = term.recv() => (),
-        _ = tokio::signal::ctrl_c() => (),
-    }
-    Ok(())
+    let stop = CancellationToken::new();
+    let lifetime = async {
+        let result = tokio::select! {
+            r = local(listener,path,state.clone(),reconnect) => r,
+            _ = restart.changed() => Ok(()),
+            _ = term.recv() => Ok(()),
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        };
+        stop.cancel();
+        result
+    };
+    let (result, ()) = tokio::join!(lifetime, transport::run(state.clone(), rx, stop.clone()));
+    result
 }
 struct SocketGuard(PathBuf);
 impl Drop for SocketGuard {
@@ -369,19 +380,28 @@ async fn doctor(cfg: &Config) -> Value {
         },
         json!(live),
     );
-    let resolved = timeout(cfg.timeout(), tokio::net::lookup_host(&cfg.node.address)).await;
+    let dial = if let Some(proxy) = &cfg.node.proxy {
+        proxy_protocol::tunnel::validate_proxy(proxy)
+    } else {
+        proxy_protocol::tunnel::validate_endpoint(&cfg.node.address)
+    };
+    let resolved = timeout(cfg.timeout(), async {
+        let dial = dial?;
+        let host = dial.host_str().context("missing dial host")?;
+        let host = host.trim_matches(['[', ']']);
+        let port = dial.port_or_known_default().context("missing dial port")?;
+        let mut addresses = tokio::net::lookup_host((host, port)).await?;
+        Ok::<bool, anyhow::Error>(addresses.next().is_some())
+    })
+    .await;
     add(
-        "node_resolution",
-        if resolved
-            .ok()
-            .and_then(Result::ok)
-            .is_some_and(|mut iter| iter.next().is_some())
-        {
+        "dial_endpoint_resolution",
+        if matches!(resolved, Ok(Ok(true))) {
             "PASS"
         } else {
             "FAIL"
         },
-        json!(cfg.node.address),
+        json!({"via_http_connect":cfg.node.proxy.is_some()}),
     );
     let (v4, v6) = config::address_families(&cfg.network);
     add(
@@ -429,15 +449,9 @@ async fn doctor(cfg: &Config) -> Value {
         },
         json!(socket.map(|m| format!("{:o}", m.permissions().mode() & 0o777))),
     );
-    let systemd = Path::new("/run/systemd/system").is_dir();
-    add(
-        "systemd",
-        if systemd { "PASS" } else { "UNKNOWN" },
-        json!({"runtime_present":systemd}),
-    );
     let verified = live.as_ref().is_some_and(|v| v["tunnel"]["online"] == true);
     add(
-        "node_tls_and_quic",
+        "node_tls_and_wss",
         if verified { "PASS" } else { "UNKNOWN" },
         json!({"authenticated_tunnel":verified}),
     );
@@ -485,16 +499,14 @@ fn main() -> Result<()> {
     let mut args = Args::parse();
     let foreground = if let Commands::Run {
         endpoint: Some(endpoint),
+        proxy,
     } = &args.command
     {
         ensure!(
             args.config.is_none(),
             "use either a positional node endpoint or --config"
         );
-        if install::uses_systemd() {
-            return install::start(endpoint);
-        }
-        let prepared = install::prepare_foreground(endpoint)?;
+        let prepared = install::prepare_foreground(endpoint, proxy.as_deref())?;
         args.config = Some(prepared.config.clone());
         Some(prepared)
     } else {

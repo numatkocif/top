@@ -1,10 +1,10 @@
 # Manual enrollment for a node using a private CA and an existing registration key.
 # For a compatible node with public TLS and open enrollment, use:
-#   sudo ./top-relay run NODE_HOST:18888
+#   nohup ./top-relay run wss://n.toptwo.online/relay >> top-relay.log 2>&1 </dev/null &
 
 [node]
-address = "proxy.example.net:18888"
-server_name = "proxy.example.net"
+address = "wss://proxy.example.net/relay"
+# proxy = "http://127.0.0.1:18080"
 ca_file = "/opt/top-relay/tls/node-ca.pem"
 registration_key_file = "/opt/top-relay/data/registration.secret"
 

@@ -3,8 +3,8 @@ use crate::{
     config::{Config, address_families},
 };
 use bytes::Bytes;
+use proxy_protocol::tunnel::{Connection, RecvStream, SendStream};
 use proxy_protocol::{Datagram, SessionRequest, SessionResult, Target, read_frame, write_frame};
-use quinn::{Connection, RecvStream, SendStream};
 use std::{
     collections::HashMap,
     io,
@@ -26,7 +26,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Egress {
     config: Arc<Config>,
-    pub quic: Connection,
+    tunnel: Connection,
+    node_addresses: Arc<Vec<SocketAddr>>,
     dns: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<Uuid, Entry>>>,
     state: Arc<State>,
@@ -60,16 +61,30 @@ impl Drop for Slot {
     }
 }
 impl Egress {
-    pub fn new(
+    pub async fn new(
         config: Arc<Config>,
-        quic: Connection,
+        tunnel: Connection,
         state: Arc<State>,
         dns: Arc<Semaphore>,
     ) -> Self {
         let families = address_families(&config.network);
+        let mut node_addresses = tunnel.node_address().into_iter().collect::<Vec<_>>();
+        if config.node.proxy.is_some()
+            && let Ok(endpoint) = proxy_protocol::tunnel::validate_endpoint(&config.node.address)
+            && let (Some(host), Some(port)) =
+                (endpoint.host_str(), endpoint.port_or_known_default())
+            && let Ok(Ok(resolved)) = timeout(
+                Duration::from_secs(1),
+                tokio::net::lookup_host((host.trim_matches(['[', ']']), port)),
+            )
+            .await
+        {
+            node_addresses.extend(resolved.take(16));
+        }
         Self {
             config,
-            quic,
+            tunnel,
+            node_addresses: Arc::new(node_addresses),
             dns,
             sessions: Default::default(),
             state,
@@ -111,7 +126,7 @@ impl Egress {
     }
     pub fn route(&self, bytes: Bytes) {
         if self
-            .quic
+            .tunnel
             .max_datagram_size()
             .is_none_or(|max| bytes.len() > max)
         {
@@ -130,7 +145,7 @@ impl Egress {
 
     fn check_endpoint(&self, cfg: &Config, addr: SocketAddr) -> io::Result<()> {
         let addr = proxy_protocol::canonical(addr);
-        let peer = proxy_protocol::canonical(self.quic.remote_address());
+        let peer = proxy_protocol::canonical(self.tunnel.remote_address());
         cfg.policy.check_addr(addr)?;
         let exact_exception = cfg
             .policy
@@ -147,7 +162,14 @@ impl Egress {
             .as_ref()
             .ok_or(io::ErrorKind::PermissionDenied)?;
         if addr == peer
-            || (!exact_exception && (addr.ip() == peer.ip() || addresses.contains(&addr.ip())))
+            || self.node_addresses.contains(&addr)
+            || (!exact_exception
+                && (addr.ip() == peer.ip()
+                    || addresses.contains(&addr.ip())
+                    || self
+                        .node_addresses
+                        .iter()
+                        .any(|node| node.ip() == addr.ip())))
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -256,7 +278,7 @@ impl Egress {
                 tokio::select! {
                     r = copy => { r?; }
                     _ = idle_timer(&last, idle) => (),
-                    _ = self.quic.closed() => (),
+                    _ = self.tunnel.closed() => (),
                 }
             }
             SessionRequest::Udp { id } => {
@@ -277,11 +299,10 @@ impl Egress {
                 let mut byte = [0u8; 1];
                 tokio::select! {
                     _ = recv.read(&mut byte) => (),
-                    _ = send.stopped() => (),
-                    _ = self.quic.closed() => (),
+                    _ = self.tunnel.closed() => (),
                     _ = self.udp_relay(id, rx, sockets) => (),
                 }
-                let _ = send.finish();
+                let _ = timeout(Duration::from_secs(1), send.shutdown()).await;
             }
             SessionRequest::Upgrade {
                 job_id,
@@ -289,7 +310,6 @@ impl Egress {
                 signature,
             } => {
                 let Ok(_slot) = self.state.upgrade_slot.try_acquire() else {
-                    let _ = recv.stop(1u32.into());
                     let outcome = proxy_protocol::UpgradeOutcome {
                         accepted: false,
                         message: "upgrade in progress".into(),
@@ -347,7 +367,7 @@ impl Egress {
         let mut deadline = Instant::now() + idle;
         let mut peers = HashMap::<SocketAddr, Instant>::new();
         let size = self
-            .quic
+            .tunnel
             .max_datagram_size()
             .unwrap_or(0)
             .saturating_add(1)
@@ -408,10 +428,10 @@ impl Egress {
                 continue;
             };
             if self
-                .quic
+                .tunnel
                 .max_datagram_size()
                 .is_none_or(|max| encoded.len() > max)
-                || self.quic.send_datagram(encoded).is_err()
+                || self.tunnel.send_datagram(encoded).is_err()
             {
                 self.count_drop();
                 continue;

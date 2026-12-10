@@ -1,10 +1,10 @@
 //! Only the fixed, administrator-installed launcher chooses a worker executable.
 use crate::{config::Config, identity};
 use anyhow::{Context, Result, ensure};
+use proxy_protocol::tunnel::{RecvStream, SendStream};
 use proxy_protocol::{
     Control, LEGACY_RELAY_PROGRAM, RELAY_PROGRAM, ReleaseManifest, UpgradeOutcome, write_frame,
 };
-use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,7 +17,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::watch,
     time::{Instant, timeout},
@@ -204,16 +204,13 @@ async fn stage(cfg: &Config, job_id: Uuid, signed: Signed, recv: &mut RecvStream
     let mut buf = vec![0u8; 32768];
     while remaining != 0 {
         let max = (remaining as usize).min(buf.len());
-        let n = recv
-            .read(&mut buf[..max])
-            .await?
-            .context("truncated release image")?;
+        let n = recv.read(&mut buf[..max]).await?;
         ensure!(n > 0, "truncated release image");
         dest.write_all(&buf[..n]).await?;
         remaining -= n as u64;
     }
     ensure!(
-        recv.read(&mut buf[..1]).await?.is_none(),
+        recv.read(&mut buf[..1]).await? == 0,
         "oversized release image"
     );
     dest.flush().await?;
@@ -287,19 +284,15 @@ pub async fn receive(
     } else {
         "upgrade rejected"
     };
-    if !accepted {
-        let _ = recv.stop(1u32.into());
-    }
     let outcome = UpgradeOutcome {
         accepted,
         message: message.into(),
     };
-    let result = timeout(Duration::from_secs(4), write_frame(&mut send, &outcome)).await;
-    let _ = send.finish();
-    if accepted {
-        let _ = timeout(Duration::from_secs(2), send.stopped()).await;
-    }
-    result??;
+    timeout(Duration::from_secs(4), async {
+        write_frame(&mut send, &outcome).await?;
+        send.shutdown().await
+    })
+    .await??;
     Ok(())
 }
 pub fn report(cfg: &Config) -> Result<Option<Control>> {
@@ -455,7 +448,7 @@ pub async fn supervise(cfg: Config, path: PathBuf) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             let launcher_pid = unsafe { libc::getpid() };
-            // Keep the worker tied to the launcher even outside a systemd service cgroup.
+            // Keep the worker tied to the launcher when started from a terminal or nohup.
             unsafe {
                 worker.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {

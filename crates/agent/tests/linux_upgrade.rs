@@ -1,23 +1,29 @@
 //! Run explicitly as root on an isolated x86_64 Linux test host. The supervisor and
-//! workers run under UID/GID 65534 and connect only to the loopback QUIC endpoint.
+//! workers run under UID/GID 65534 and connect only to the loopback WSS endpoint.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 use proxy_protocol::{
     Control, LEGACY_RELAY_PROGRAM, RELAY_PROGRAM, ReleaseManifest, SessionRequest, UpgradeOutcome,
-    read_frame, server_quic, write_frame,
+    read_frame, server_tls, tunnel::Connection, write_frame,
 };
-use quinn::{Connection, Endpoint};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
-use tokio::{net::UnixStream, process::Command, sync::mpsc, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, UnixStream},
+    process::Command,
+    sync::mpsc,
+    time::timeout,
+};
 use uuid::Uuid;
 
 enum Event {
@@ -103,7 +109,7 @@ async fn send_image(
     )
     .await?;
     tx.write_all(bytes).await?;
-    tx.finish()?;
+    tx.shutdown().await?;
     let outcome: UpgradeOutcome = read_frame(&mut rx).await?;
     ensure!(outcome.accepted, "staging failed: {}", outcome.message);
     Ok(job_id)
@@ -192,18 +198,19 @@ async fn live_signed_replacement_and_failed_health_rollback() -> Result<()> {
         fs::set_permissions(root.join("server.key"), fs::Permissions::from_mode(0o600))?;
         let signer = SigningKey::generate(&mut rand::rngs::OsRng);
         public_file(&root.join("release.pub"), signer.verifying_key().to_bytes())?;
-        let endpoint = Endpoint::server(
-            server_quic(&root.join("ca.pem"), &root.join("server.key"))?,
-            "127.0.0.1:0".parse()?,
-        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls(
+            &root.join("ca.pem"),
+            &root.join("server.key"),
+        )?));
         let config = root.join("config.toml");
         public_file(
             &config,
             format!(
                 r#"
 [node]
-address="{}"
-server_name="localhost"
+address="wss://localhost:{port}/relay"
 ca_file="ca.pem"
 registration_key_file="data/registration.secret"
 [device]
@@ -212,16 +219,18 @@ data_dir="data"
 heartbeat_seconds=1
 [upgrade]
 public_key_file="release.pub"
-"#,
-                endpoint.local_addr()?
+"#
             ),
         )?;
         let (events, mut rx) = mpsc::channel(16);
         let node = tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
+            while let Ok((socket, peer)) = listener.accept().await {
                 let tx = events.clone();
+                let tls = tls.clone();
                 tokio::spawn(async move {
-                    if let Ok(conn) = incoming.await {
+                    if let Ok(socket) = tls.accept(socket).await
+                        && let Ok(conn) = proxy_protocol::tunnel::accept(socket, peer).await
+                    {
                         let _ = node_session(conn, tx).await;
                     }
                 });

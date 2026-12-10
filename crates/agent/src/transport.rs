@@ -5,23 +5,22 @@ use crate::{
     probe::Observations,
 };
 use anyhow::{Context, Result, bail};
-use proxy_protocol::{ALPN, Control, PROTOCOL_VERSION, Register, read_frame, write_frame};
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use rand::Rng;
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+use proxy_protocol::{
+    Control, PROTOCOL_VERSION, Register, read_frame,
+    tunnel::{Connection, RecvStream, SendStream},
+    write_frame,
 };
+use rand::Rng;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, watch},
     task::JoinSet,
     time::{Instant, MissedTickBehavior, timeout},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct Link {
-    _endpoint: Endpoint,
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
@@ -51,41 +50,24 @@ fn os_version() -> String {
         .unwrap_or_else(|| std::env::consts::OS.into())
 }
 async fn connect(cfg: &Config, id: Uuid) -> Result<Link> {
-    let addresses: Vec<_> = tokio::net::lookup_host(cfg.node.address.as_str())
-        .await?
-        .take(16)
-        .collect();
-    let tls = cfg.client_quic()?;
     let key = cfg.registration_key()?;
     let (ipv4, ipv6) = address_families(&cfg.network);
-    let step = cfg.timeout() / addresses.len().clamp(1, 4) as u32;
-    for addr in addresses {
-        let bind: SocketAddr = if addr.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        let Ok(mut ep) = Endpoint::client(bind) else {
-            continue;
-        };
-        ep.set_default_client_config(tls.clone());
-        let Ok(handshake) = ep.connect(addr, &cfg.node.server_name) else {
-            continue;
-        };
-        let Ok(Ok(conn)) = timeout(step, handshake).await else {
-            continue;
-        };
-        let negotiated = conn
-            .handshake_data()
-            .and_then(|v| v.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
-        if negotiated.is_none_or(|h| h.protocol.as_deref() != Some(ALPN)) {
-            bail!("node did not negotiate proxy-v1");
-        }
-        let (mut send, mut recv) = conn.open_bi().await?;
+    let conn = proxy_protocol::tunnel::connect(
+        &cfg.node.address,
+        cfg.node.proxy.as_deref(),
+        cfg.tls_roots()?,
+    )
+    .await?;
+    tracing::info!(
+        via_http_connect = cfg.node.proxy.is_some(),
+        "verified WSS tunnel established"
+    );
+    let registration = async {
+        let (mut send, mut recv) = conn.open_bi().await.context("open registration stream")?;
         let register = Register {
             device_id: id,
             protocol_version: PROTOCOL_VERSION,
-            registration_key: key.clone(),
+            registration_key: key,
             hostname: hostname(),
             agent_version: env!("CARGO_PKG_VERSION").into(),
             os_version: os_version(),
@@ -94,8 +76,13 @@ async fn connect(cfg: &Config, id: Uuid) -> Result<Link> {
             ipv6,
             capabilities: vec!["tcp".into(), "udp".into()],
         };
-        write_frame(&mut send, &Control::Register(register)).await?;
-        match read_frame(&mut recv).await? {
+        write_frame(&mut send, &Control::Register(register))
+            .await
+            .context("send node registration")?;
+        match read_frame(&mut recv)
+            .await
+            .context("read node registration result")?
+        {
             Control::Registered {
                 node_id,
                 generation,
@@ -106,15 +93,7 @@ async fn connect(cfg: &Config, id: Uuid) -> Result<Link> {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
             {
-                return Ok(Link {
-                    _endpoint: ep,
-                    conn,
-                    send,
-                    recv,
-                    node_id,
-                    generation,
-                    challenge: probe_challenge,
-                });
+                Ok((send, recv, node_id, generation, probe_challenge))
             }
             Control::Rejected { reason } if reason == "incompatible protocol version" => {
                 bail!("incompatible protocol version")
@@ -122,8 +101,25 @@ async fn connect(cfg: &Config, id: Uuid) -> Result<Link> {
             Control::Rejected { .. } => bail!("node rejected registration"),
             _ => bail!("invalid registration response"),
         }
+    };
+    match timeout(cfg.timeout(), registration).await {
+        Ok(Ok((send, recv, node_id, generation, challenge))) => Ok(Link {
+            conn,
+            send,
+            recv,
+            node_id,
+            generation,
+            challenge,
+        }),
+        Ok(Err(error)) => {
+            conn.close(1, b"registration failed");
+            Err(error)
+        }
+        Err(_) => {
+            conn.close(1, b"registration timed out");
+            bail!("node registration timed out after WSS upgrade");
+        }
     }
-    bail!("unable to establish a verified QUIC connection")
 }
 
 async fn control(
@@ -190,10 +186,8 @@ async fn control(
 async fn online(link: Link, state: Arc<State>, dns: Arc<Semaphore>) -> Result<()> {
     let conn = link.conn;
     let cfg = state.settings.borrow().clone();
-    let mut settings = state.settings.subscribe();
-    conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32((cfg.limits.sessions + 64) as u32));
     let mut requests = JoinSet::new();
-    let ctx = Egress::new(cfg.clone(), conn.clone(), state.clone(), dns);
+    let ctx = Egress::new(cfg.clone(), conn.clone(), state.clone(), dns).await;
     let probes = crate::probe::Probes::new(&cfg.probe)?;
     let (report_tx, reports) = watch::channel((None, None));
     let probing = probes.run(report_tx, &link.challenge);
@@ -209,16 +203,11 @@ async fn online(link: Link, state: Arc<State>, dns: Arc<Semaphore>) -> Result<()
     loop {
         tokio::select! {
             done = &mut control => return done,
-            _ = settings.changed() => {
-                let cap=settings.borrow_and_update().limits.sessions+64;
-                conn.set_max_concurrent_bi_streams(quinn::VarInt::from_u32(cap as u32));
-            }
             _ = &mut probing => bail!("probe channel closed"),
             stream = conn.accept_bi() => {
-                let (mut send,mut recv) = stream?;
+                let (send, recv) = stream?;
                 let live = state.settings.borrow().clone();
                 if requests.len() >= live.limits.sessions + 64 {
-                    let _ = recv.stop(1u32.into()); let _ = send.reset(1u32.into());
                     continue;
                 }
                 let worker = ctx.configured(live);
@@ -230,23 +219,19 @@ async fn online(link: Link, state: Arc<State>, dns: Arc<Semaphore>) -> Result<()
     }
 }
 
-pub async fn run(state: Arc<State>, mut reconnect: watch::Receiver<u64>) {
+pub async fn run(state: Arc<State>, mut reconnect: watch::Receiver<u64>, stop: CancellationToken) {
     let mut attempt = 0usize;
     let dns = Arc::new(Semaphore::new(state.settings.borrow().limits.dns));
     loop {
         let cfg = state.settings.borrow().clone();
-        let start = timeout(cfg.timeout(), connect(&cfg, state.id));
         let maybe_link = tokio::select! {
-            result = start => match result {
-                Ok(Ok(link))=>Some(link),
-                Ok(Err(error))=>{
-                    let reason=if error.downcast_ref::<quinn::ConnectionError>().is_some() || error.downcast_ref::<std::io::Error>().is_some() {
-                        "node transport or registration I/O failed".to_owned()
-                    } else {error.to_string()};
-                    state.link.lock().unwrap().last_error=Some(reason);
+            _ = stop.cancelled() => return,
+            result = connect(&cfg, state.id) => match result {
+                Ok(link) => Some(link),
+                Err(error) => {
+                    state.link.lock().unwrap().last_error = Some(error.to_string());
                     None
                 }
-                Err(_)=>{state.link.lock().unwrap().last_error=Some("node handshake or registration timed out".into());None}
             },
             _ = reconnect.changed() => { attempt=0; continue; }
         };
@@ -263,18 +248,31 @@ pub async fn run(state: Arc<State>, mut reconnect: watch::Receiver<u64>) {
             crate::add_counter(&state.registrations, 1);
             tracing::info!("relay registered");
             let conn = link.conn.clone();
-            tokio::select! {
-                _ = online(link,state.clone(),dns.clone()) => (),
-                _ = reconnect.changed() => (),
+            let error = tokio::select! {
+                result = online(link,state.clone(),dns.clone()) => result.err().map(|error| error.to_string()),
+                _ = reconnect.changed() => None,
+                _ = stop.cancelled() => None,
+            };
+            conn.close(0, b"disconnect");
+            if stop.is_cancelled() {
+                let _ = timeout(Duration::from_secs(2), conn.terminated()).await;
+                return;
             }
-            conn.close(0u32.into(), b"disconnect");
-            state.link.lock().unwrap().online = false;
+            let mut status = state.link.lock().unwrap();
+            status.online = false;
+            status.last_error = error;
         }
         let base = [1u64, 2, 4, 8, 16, 30][attempt.min(5)];
         let millis = rand::thread_rng().gen_range(base * 800..=(base * 1200).min(30_000));
         attempt = attempt.saturating_add(1);
-        tracing::warn!(retry_ms = millis, "node unavailable; reconnect scheduled");
+        let last_error = state.link.lock().unwrap().last_error.clone();
+        tracing::warn!(
+            retry_ms = millis,
+            error = last_error.as_deref(),
+            "node unavailable; reconnect scheduled"
+        );
         tokio::select! {
+            _ = stop.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_millis(millis)) => (),
             _ = reconnect.changed() => { attempt=0; }
         }
@@ -294,13 +292,27 @@ mod tests {
         net::{TcpListener, UdpSocket},
     };
 
-    fn fixture(dir: &Path, allowed: Vec<SocketAddr>) -> (Config, Endpoint) {
+    struct TestNode {
+        listener: TcpListener,
+        tls: tokio_rustls::TlsAcceptor,
+    }
+
+    impl TestNode {
+        async fn accept(&self) -> Result<Connection> {
+            let (socket, peer) = self.listener.accept().await?;
+            let tls = self.tls.accept(socket).await?;
+            proxy_protocol::tunnel::accept(tls, peer).await
+        }
+    }
+
+    async fn fixture(dir: &Path, allowed: Vec<SocketAddr>) -> (Config, TestNode) {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let (ca_file, private_key) = (dir.join("ca.pem"), dir.join("key.pem"));
         fs::write(&ca_file, key.cert.pem()).unwrap();
         fs::write(&private_key, key.signing_key.serialize_pem()).unwrap();
-        let server = proxy_protocol::server_quic(&ca_file, &private_key).unwrap();
-        let endpoint = Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server = proxy_protocol::server_tls(&ca_file, &private_key).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let registration_key_file = dir.join("registration-key");
         proxy_protocol::publish_secret(
             &registration_key_file,
@@ -309,8 +321,8 @@ mod tests {
         .unwrap();
         let config = Config {
             node: Node {
-                address: endpoint.local_addr().unwrap().to_string(),
-                server_name: "localhost".into(),
+                address: format!("wss://localhost:{port}/relay"),
+                proxy: None,
                 ca_file: Some(ca_file),
                 registration_key_file: Some(registration_key_file),
                 open_enrollment: false,
@@ -335,11 +347,17 @@ mod tests {
                 ..Default::default()
             },
         };
-        (config, endpoint)
+        (
+            config,
+            TestNode {
+                listener,
+                tls: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+            },
+        )
     }
 
-    async fn register(server: &Endpoint, id: Uuid) -> (Connection, SendStream, RecvStream) {
-        let conn = server.accept().await.unwrap().await.unwrap();
+    async fn register(server: &TestNode, id: Uuid) -> (Connection, SendStream, RecvStream) {
+        let conn = server.accept().await.unwrap();
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
         let Control::Register(reg) = read_frame(&mut recv).await.unwrap() else {
             panic!("expected register")
@@ -374,11 +392,11 @@ mod tests {
     async fn operator_reconnect_preserves_identity_and_replaces_the_transport() {
         timeout(Duration::from_secs(6), async {
             let dir = tempfile::tempdir().unwrap();
-            let (cfg, server) = fixture(dir.path(), vec![]);
+            let (cfg, server) = fixture(dir.path(), vec![]).await;
             let id = crate::identity::device_id(&cfg.device.data_dir).unwrap();
             let state = Arc::new(State::new(id, cfg));
             let (requested, rx) = watch::channel(0u64);
-            let agent = tokio::spawn(run(state.clone(), rx));
+            let agent = tokio::spawn(run(state.clone(), rx, CancellationToken::new()));
             let (first, _send, mut recv) = register(&server, id).await;
             assert!(matches!(
                 read_frame::<Control>(&mut recv).await.unwrap(),
@@ -391,7 +409,9 @@ mod tests {
                 Control::Heartbeat
             ));
             assert_ne!(first.stable_id(), second.stable_id());
-            assert!(first.close_reason().is_some());
+            timeout(Duration::from_secs(2), first.closed())
+                .await
+                .unwrap();
             assert_eq!(state.registrations.load(Ordering::Relaxed), 2);
             agent.abort();
             let _ = agent.await;
@@ -403,11 +423,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_node_name_mismatch_before_registration() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut cfg, server) = fixture(dir.path(), vec![]);
-        cfg.node.server_name = "untrusted.invalid".into();
+        let (mut cfg, server) = fixture(dir.path(), vec![]).await;
+        cfg.node.address = cfg.node.address.replace("localhost", "127.0.0.1");
         let side = async {
-            let incoming = server.accept().await.unwrap();
-            let _ = incoming.await;
+            let _ = server.accept().await;
         };
         let (result, _) = timeout(Duration::from_secs(4), async {
             tokio::join!(connect(&cfg, Uuid::new_v4()), side)
@@ -425,7 +444,7 @@ mod tests {
             let intruder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let (tcp_addr, udp_addr) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
             let dir = tempfile::tempdir().unwrap();
-            let (cfg, server) = fixture(dir.path(), vec![tcp_addr, udp_addr]);
+            let (cfg, server) = fixture(dir.path(), vec![tcp_addr, udp_addr]).await;
             let id = Uuid::new_v4();
             let (link, (node, mut control_write, mut control_read)) =
                 tokio::join!(connect(&cfg, id), register(&server, id));
@@ -467,7 +486,7 @@ mod tests {
             )
             .await
             .unwrap();
-            resolve_tx.finish().unwrap();
+            resolve_tx.shutdown().await.unwrap();
             let addresses: proxy_protocol::ResolveResult =
                 read_frame(&mut resolve_rx).await.unwrap();
             assert_eq!(addresses.code, 0);
@@ -506,13 +525,15 @@ mod tests {
             let (_, _, full) = request(&node, SessionRequest::Udp { id: Uuid::new_v4() }).await;
             assert_ne!(full.code, 0);
             tx.write_all(b"outbound").await.unwrap();
-            tx.finish().unwrap();
+            tx.shutdown().await.unwrap();
             let mut collected = Vec::new();
             socket.read_to_end(&mut collected).await.unwrap();
             assert_eq!(collected, b"outbound");
             socket.write_all(b"after EOF").await.unwrap();
             socket.shutdown().await.unwrap();
-            assert_eq!(rx.read_to_end(128).await.unwrap(), b"after EOF");
+            let mut reply = Vec::new();
+            rx.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"after EOF");
             while state.tcp.load(Ordering::Relaxed) != 0 {
                 tokio::task::yield_now().await;
             }
@@ -553,7 +574,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            lifetime.finish().unwrap();
+            lifetime.shutdown().await.unwrap();
             while state.udp.load(Ordering::Relaxed) != 0 {
                 tokio::task::yield_now().await;
             }
@@ -563,7 +584,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            node.close(0u32.into(), b"done");
+            node.close(0, b"done");
             let _ = agent.await.unwrap();
         })
         .await

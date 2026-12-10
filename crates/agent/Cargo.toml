@@ -1,6 +1,6 @@
 [package]
 name = "top-relay"
-version = "1.2.1"
+version = "2.0.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -16,7 +16,6 @@ clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 libc.workspace = true
-quinn.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

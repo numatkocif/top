@@ -16,59 +16,12 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const UNIT: &str = "top-relay.service";
 const ACCOUNT: &str = "top-relay";
-const UNIT_FILE: &str = "/etc/systemd/system/top-relay.service";
-const UNIT_CONTENT: &str = include_str!("../../../systemd/top-relay.service");
-const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
 pub struct ForegroundStartup {
     pub config: PathBuf,
     _runtime_lock: File,
     _setup_lock: Option<File>,
-}
-
-fn systemd_is_available(pid_one: &str, runtime: bool, controller: bool) -> bool {
-    pid_one.trim_end() == "systemd" && runtime && controller
-}
-
-pub fn uses_systemd() -> bool {
-    let pid_one = fs::read_to_string("/proc/1/comm").unwrap_or_default();
-    systemd_is_available(
-        &pid_one,
-        Path::new("/run/systemd/system").is_dir(),
-        Path::new(SYSTEMCTL).is_file(),
-    )
-}
-
-pub fn start(endpoint: &str) -> Result<()> {
-    let config = managed_config(endpoint)?;
-    ensure!(
-        unsafe { libc::geteuid() } == 0,
-        "run with sudo to install and enable the system service"
-    );
-    let (_setup_lock, _) = prepare_root_state()?;
-    let executable = fs::read("/proc/self/exe").context("read the current relay executable")?;
-    let binary = Path::new(INSTALL_DIR).join(ACCOUNT);
-    let config_path = Path::new(MANAGED_CONFIG);
-    let unit_path = Path::new(UNIT_FILE);
-    for path in [binary.as_path(), config_path, unit_path] {
-        secure_file(path)?;
-    }
-    let unit_changed = install_file(unit_path, UNIT_CONTENT.as_bytes(), 0o644)?;
-    let binary_changed = install_file(&binary, &executable, 0o755)?;
-    let config_changed = install_file(config_path, config.as_bytes(), 0o644)?;
-    system(SYSTEMCTL, &["daemon-reload"])?;
-    system(SYSTEMCTL, &["enable", UNIT])?;
-    let operation = if unit_changed || binary_changed || config_changed {
-        "restart"
-    } else {
-        "start"
-    };
-    system(SYSTEMCTL, &[operation, UNIT])?;
-    println!("{UNIT} is enabled and started. The relay will connect in the background.");
-    println!("Check registration with {INSTALL_DIR}/{ACCOUNT} status.");
-    Ok(())
 }
 
 fn prepare_root_state() -> Result<(File, Account)> {
@@ -127,13 +80,13 @@ fn prepare_root_state() -> Result<(File, Account)> {
     Ok((lock, account))
 }
 
-pub fn prepare_foreground(endpoint: &str) -> Result<ForegroundStartup> {
+pub fn prepare_foreground(endpoint: &str, proxy: Option<&str>) -> Result<ForegroundStartup> {
     ensure!(cfg!(target_os = "linux"), "top-relay requires Linux");
     if unsafe { libc::geteuid() } != 0 {
         let dir = local_state_path().context("set HOME to an absolute, writable home directory")?;
-        return prepare_local_foreground(endpoint, &dir);
+        return prepare_local_foreground(endpoint, proxy, &dir);
     }
-    let raw_config = managed_config(endpoint)?;
+    let raw_config = managed_config(endpoint, proxy)?;
     let (setup_lock, account) = prepare_root_state()?;
     let runtime_lock = lock_runtime_as(Path::new(MANAGED_DATA), account.uid, Some(account.gid))?;
     let config = PathBuf::from(MANAGED_CONFIG);
@@ -146,8 +99,12 @@ pub fn prepare_foreground(endpoint: &str) -> Result<ForegroundStartup> {
     })
 }
 
-fn prepare_local_foreground(endpoint: &str, dir: &Path) -> Result<ForegroundStartup> {
-    let raw_config = endpoint_config(endpoint, "data")?;
+fn prepare_local_foreground(
+    endpoint: &str,
+    proxy: Option<&str>,
+    dir: &Path,
+) -> Result<ForegroundStartup> {
+    let raw_config = endpoint_config(endpoint, proxy, "data")?;
     crate::identity::ensure_directory(dir)?;
     let data = dir.join("data");
     crate::identity::ensure_directory(&data)?;
@@ -445,11 +402,11 @@ fn secure_file(path: &Path) -> Result<Option<fs::Metadata>> {
     Ok(Some(meta))
 }
 
-fn install_file(path: &Path, bytes: &[u8], mode: u32) -> Result<bool> {
+fn install_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if secure_file(path)?.is_some_and(|meta| meta.mode() & 0o7777 == mode)
         && fs::read(path)? == bytes
     {
-        return Ok(false);
+        return Ok(());
     }
     let parent = path.parent().context("missing installation directory")?;
     let mut staged = NamedTempFile::new_in(parent)?;
@@ -460,7 +417,7 @@ fn install_file(path: &Path, bytes: &[u8], mode: u32) -> Result<bool> {
     staged.as_file().sync_all()?;
     staged.persist(path).map_err(|error| error.error)?;
     File::open(parent)?.sync_all()?;
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -468,34 +425,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_running_systemd_selects_the_service_installer() {
-        assert!(systemd_is_available("systemd\n", true, true));
-        assert!(!systemd_is_available("tini\n", true, true));
-        assert!(!systemd_is_available("systemd\n", false, true));
-        assert!(!systemd_is_available("systemd\n", true, false));
-    }
-
-    #[test]
     fn foreground_relaunch_keeps_identity_and_never_changes_live_configuration() -> Result<()> {
         let work = tempfile::tempdir()?;
         let state = work.path().join(".top-relay");
-        let first = prepare_local_foreground("192.0.2.9:18888", &state)?;
+        let first = prepare_local_foreground("wss://node-one.example/relay", None, &state)?;
         let cfg = crate::config::Config::load(&first.config)?;
         assert_eq!(cfg.device.data_dir, state.join("data"));
         let device_id = crate::identity::device_id(&cfg.device.data_dir)?;
-        let error = prepare_local_foreground("192.0.2.10:18888", &state)
+        let error = prepare_local_foreground("wss://node-two.example/relay", None, &state)
             .err()
             .context("duplicate startup unexpectedly acquired the running relay's lock")?;
         assert_eq!(error.to_string(), "acquire exclusive relay lock");
         assert_eq!(
             crate::config::Config::load(&first.config)?.node.address,
-            "192.0.2.9:18888"
+            "wss://node-one.example/relay"
         );
         drop(first);
 
-        let restarted = prepare_local_foreground("192.0.2.10:18888", &state)?;
+        let restarted = prepare_local_foreground("wss://node-two.example/relay", None, &state)?;
         let cfg = crate::config::Config::load(&restarted.config)?;
-        assert_eq!(cfg.node.address, "192.0.2.10:18888");
+        assert_eq!(cfg.node.address, "wss://node-two.example/relay");
         assert_eq!(device_id, crate::identity::device_id(&cfg.device.data_dir)?);
         Ok(())
     }
