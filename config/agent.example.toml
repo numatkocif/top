@@ -1,0 +1,42 @@
+[node]
+address = "proxy.example.net:18888"
+server_name = "proxy.example.net"
+ca_file = "/opt/proxy-agent/tls/node-ca.pem"
+registration_key_file = "/opt/proxy-agent/data/registration.secret"
+
+[device]
+data_dir = "/opt/proxy-agent/data"
+
+[network]
+# Capabilities are detected locally by default.
+# ipv4 = true
+# ipv6 = false
+
+[connection]
+handshake_seconds = 10
+target_seconds = 10
+tcp_idle_seconds = 300
+udp_idle_seconds = 60
+heartbeat_seconds = 10
+
+[limits]
+sessions = 1000
+dns = 32
+
+[policy]
+blocked_ports = [22, 23, 25, 110, 111, 135, 137, 138, 139, 143, 445, 465, 587, 2375, 2376, 3389, 5432, 5900, 6379, 1888, 18880, 18888, 27017, 11211]
+allowed_targets = []
+blocked_addresses = []
+
+[probe]
+# ipv4_url = "https://ip4.example.net/v1/ip"
+# ipv6_url = "https://ip6.example.net/v1/ip"
+# ca_file = "/opt/proxy-agent/tls/probe-ca.pem"
+interval_seconds = 60
+
+[logging]
+level = "info"
+
+# Enable signed upgrades only with the stable root-owned installation.
+# [upgrade]
+# public_key_file = "/opt/proxy-agent/trust/agent-release.pub"

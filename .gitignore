@@ -1,0 +1,13 @@
+/target/
+/artifacts/*
+!/artifacts/.gitkeep
+/.runtime/
+/.superpowers/
+*.sqlite
+*.sqlite-*
+*.key
+*.pem
+*.secret
+.env
+__pycache__/
+*.pyc
