@@ -12,9 +12,9 @@ use config::Config;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     net::SocketAddr,
-    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -57,9 +57,9 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Install and start for an endpoint, or use the existing configuration in the foreground.
+    /// Start for a node endpoint, or use the existing configuration in the foreground.
     Run {
-        /// Node host:port or [IPv6]:port for system service installation.
+        /// Node host:port or [IPv6]:port for automatic setup.
         endpoint: Option<String>,
     },
     #[command(hide = true)]
@@ -248,21 +248,22 @@ async fn control_request(cfg: &Config, action: &str) -> Result<Value> {
     .await?
 }
 
-async fn serve(config: Config, path: PathBuf) -> Result<()> {
+async fn serve(
+    config: Config,
+    path: PathBuf,
+    foreground: Option<install::ForegroundStartup>,
+) -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
         "run the relay under a dedicated non-root account"
     );
     validate_assets(&config)?;
     let id = identity::device_id(&config.device.data_dir)?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(config.device.data_dir.join("agent.lock"))?;
-    lock.try_lock().context("acquire exclusive relay lock")?;
+    let _lock = if foreground.is_some() {
+        None
+    } else {
+        Some(install::lock_runtime(&config.device.data_dir)?)
+    };
     let control_path = config.device.data_dir.join("control.sock");
     match fs::symlink_metadata(&control_path) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&control_path)?,
@@ -481,17 +482,35 @@ fn print_value(value: &Value, as_json: bool) {
 }
 
 fn main() -> Result<()> {
+    let mut args = Args::parse();
+    let foreground = if let Commands::Run {
+        endpoint: Some(endpoint),
+    } = &args.command
+    {
+        ensure!(
+            args.config.is_none(),
+            "use either a positional node endpoint or --config"
+        );
+        if install::uses_systemd() {
+            return install::start(endpoint);
+        }
+        let prepared = install::prepare_foreground(endpoint)?;
+        args.config = Some(prepared.config.clone());
+        Some(prepared)
+    } else {
+        None
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let result = runtime.block_on(command());
+    let result = runtime.block_on(command(args, foreground));
     // The system resolver may still have an OS lookup in flight after tunnel cancellation.
     runtime.shutdown_timeout(Duration::from_secs(3));
     result
 }
 
-async fn command() -> Result<()> {
+async fn command(args: Args, foreground: Option<install::ForegroundStartup>) -> Result<()> {
     let (level, handle) = reload::Layer::new(LevelFilter::INFO);
     tracing_subscriber::registry()
         .with(level)
@@ -503,7 +522,6 @@ async fn command() -> Result<()> {
         )
         .init();
     let _ = LOG_FILTER.set(handle);
-    let args = Args::parse();
     if matches!(args.command, Commands::Version) {
         print_value(
             &json!({"version":env!("CARGO_PKG_VERSION"),"protocol_version":proxy_protocol::PROTOCOL_VERSION}),
@@ -511,26 +529,14 @@ async fn command() -> Result<()> {
         );
         return Ok(());
     }
-    if let Commands::Run {
-        endpoint: Some(endpoint),
-    } = &args.command
-    {
-        ensure!(
-            args.config.is_none(),
-            "use either a positional node endpoint or --config"
-        );
-        return install::start(endpoint);
-    }
-    let path = args
-        .config
-        .unwrap_or_else(|| config::default_config_path().into());
+    let path = args.config.unwrap_or_else(config::default_config_path);
     let cfg = Config::load(&path)?;
     set_log_level(&cfg)?;
     let value = match args.command {
         Commands::Run { .. } if cfg.upgrade.public_key_file.is_some() => {
             return upgrade::supervise(cfg, path).await;
         }
-        Commands::Run { .. } | Commands::Worker => return serve(cfg, path).await,
+        Commands::Run { .. } | Commands::Worker => return serve(cfg, path, foreground).await,
         Commands::Init => json!({"device_id":identity::device_id(&cfg.device.data_dir)?}),
         Commands::Status => control_request(&cfg, "status").await?,
         Commands::Info => control_request(&cfg, "info").await?,

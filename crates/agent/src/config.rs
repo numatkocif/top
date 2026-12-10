@@ -63,6 +63,14 @@ pub const INSTALL_DIR: &str = "/opt/top-relay";
 pub const MANAGED_CONFIG: &str = "/opt/top-relay/managed.toml";
 pub const LEGACY_CONFIG: &str = "/opt/top-relay/config.toml";
 pub const MANAGED_DATA: &str = "/opt/top-relay/data";
+pub const LOCAL_CONFIG: &str = "managed.toml";
+
+pub fn local_state_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".top-relay"))
+}
 
 fn enrollment_endpoint(endpoint: &str) -> Result<(String, String)> {
     let (host, port) = endpoint
@@ -93,17 +101,28 @@ fn enrollment_endpoint(endpoint: &str) -> Result<(String, String)> {
 }
 
 pub fn managed_config(endpoint: &str) -> Result<String> {
+    endpoint_config(endpoint, MANAGED_DATA)
+}
+
+pub fn endpoint_config(endpoint: &str, data_dir: &str) -> Result<String> {
     let (address, server_name) = enrollment_endpoint(endpoint)?;
     Ok(format!(
-        "[node]\naddress = {address:?}\nserver_name = {server_name:?}\nopen_enrollment = true\n\n[device]\ndata_dir = {MANAGED_DATA:?}\n"
+        "[node]\naddress = {address:?}\nserver_name = {server_name:?}\nopen_enrollment = true\n\n[device]\ndata_dir = {data_dir:?}\n"
     ))
 }
 
-pub fn default_config_path() -> &'static Path {
+pub fn default_config_path() -> PathBuf {
+    if unsafe { libc::geteuid() } != 0
+        && !crate::install::uses_systemd()
+        && let Some(path) = local_state_path().map(|dir| dir.join(LOCAL_CONFIG))
+        && path.symlink_metadata().is_ok()
+    {
+        return path;
+    }
     if fs::symlink_metadata(MANAGED_CONFIG).is_ok() {
-        Path::new(MANAGED_CONFIG)
+        MANAGED_CONFIG.into()
     } else {
-        Path::new(LEGACY_CONFIG)
+        LEGACY_CONFIG.into()
     }
 }
 
