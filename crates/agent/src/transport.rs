@@ -5,9 +5,7 @@ use crate::{
     probe::Observations,
 };
 use anyhow::{Context, Result, bail};
-use proxy_protocol::{
-    ALPN, Control, PROTOCOL_VERSION, Register, client_quic, read_frame, write_frame,
-};
+use proxy_protocol::{ALPN, Control, PROTOCOL_VERSION, Register, read_frame, write_frame};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use rand::Rng;
 use std::{
@@ -57,7 +55,7 @@ async fn connect(cfg: &Config, id: Uuid) -> Result<Link> {
         .await?
         .take(16)
         .collect();
-    let tls = client_quic(&cfg.node.ca_file)?;
+    let tls = cfg.client_quic()?;
     let key = cfg.registration_key()?;
     let (ipv4, ipv6) = address_families(&cfg.network);
     let step = cfg.timeout() / addresses.len().clamp(1, 4) as u32;
@@ -313,8 +311,9 @@ mod tests {
             node: Node {
                 address: endpoint.local_addr().unwrap().to_string(),
                 server_name: "localhost".into(),
-                ca_file,
-                registration_key_file,
+                ca_file: Some(ca_file),
+                registration_key_file: Some(registration_key_file),
+                open_enrollment: false,
             },
             device: Device {
                 data_dir: dir.join("agent-data"),

@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use rand::{RngCore, rngs::OsRng};
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
@@ -79,6 +80,42 @@ pub fn device_id(dir: &Path) -> Result<Uuid> {
     result
 }
 
+pub fn open_registration_key(dir: &Path) -> Result<String> {
+    const PREFIX: &str = "open-v1:";
+    ensure_directory(dir)?;
+    let path = dir.join("open-registration.secret");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => (),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut bytes = [0u8; 32];
+            OsRng
+                .try_fill_bytes(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("read operating system randomness"))?;
+            let secret = format!("{PREFIX}{}", hex::encode(bytes));
+            match proxy_protocol::publish_secret(&path, secret.as_bytes()) {
+                Ok(()) => File::open(dir)?.sync_all()?,
+                Err(err)
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|cause| cause.kind() == ErrorKind::AlreadyExists) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let secret = private_file(&path, PREFIX.len() + 64)?;
+    ensure!(
+        secret
+            .strip_prefix(PREFIX)
+            .is_some_and(|value| value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+        "invalid open enrollment secret"
+    );
+    Ok(secret)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +145,29 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(private_file(&path, 64).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_registration_secret_stays_private_and_stable() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("state");
+        thread::scope(|s| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| open_registration_key(&dir).unwrap()))
+                .collect();
+            let secrets: Vec<_> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+            let secret = open_registration_key(&dir).unwrap();
+            assert_eq!(secret.len(), "open-v1:".len() + 64);
+            assert!(secret.starts_with("open-v1:"));
+            assert!(secrets.iter().all(|value| value == &secret));
+        });
+        let path = dir.join("open-registration.secret");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(&path, "corrupt").unwrap();
+        assert!(open_registration_key(&dir).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "corrupt");
     }
 }

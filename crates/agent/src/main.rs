@@ -1,6 +1,7 @@
 mod config;
 mod egress;
 mod identity;
+mod install;
 mod probe;
 mod transport;
 mod upgrade;
@@ -45,8 +46,9 @@ fn set_log_level(cfg: &Config) -> Result<()> {
     about = "Authorized device egress relay"
 )]
 struct Args {
-    #[arg(long, global = true, default_value = "/opt/top-relay/config.toml")]
-    config: PathBuf,
+    /// Use an explicit configuration file instead of the installed service configuration.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -55,8 +57,11 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the authenticated relay in the foreground.
-    Run,
+    /// Install and start for an endpoint, or use the existing configuration in the foreground.
+    Run {
+        /// Node host:port or [IPv6]:port for system service installation.
+        endpoint: Option<String>,
+    },
     #[command(hide = true)]
     Worker,
     /// Create or read the persistent device identity.
@@ -146,7 +151,7 @@ fn validate_assets(cfg: &Config) -> Result<()> {
     if cfg.upgrade.public_key_file.is_some() {
         upgrade::public_key(cfg)?;
     }
-    proxy_protocol::client_quic(&cfg.node.ca_file)?;
+    cfg.client_quic()?;
     probe::Probes::new(&cfg.probe)?;
     Ok(())
 }
@@ -506,13 +511,26 @@ async fn command() -> Result<()> {
         );
         return Ok(());
     }
-    let cfg = Config::load(&args.config)?;
+    if let Commands::Run {
+        endpoint: Some(endpoint),
+    } = &args.command
+    {
+        ensure!(
+            args.config.is_none(),
+            "use either a positional node endpoint or --config"
+        );
+        return install::start(endpoint);
+    }
+    let path = args
+        .config
+        .unwrap_or_else(|| config::default_config_path().into());
+    let cfg = Config::load(&path)?;
     set_log_level(&cfg)?;
     let value = match args.command {
-        Commands::Run if cfg.upgrade.public_key_file.is_some() => {
-            return upgrade::supervise(cfg, args.config).await;
+        Commands::Run { .. } if cfg.upgrade.public_key_file.is_some() => {
+            return upgrade::supervise(cfg, path).await;
         }
-        Commands::Run | Commands::Worker => return serve(cfg, args.config).await,
+        Commands::Run { .. } | Commands::Worker => return serve(cfg, path).await,
         Commands::Init => json!({"device_id":identity::device_id(&cfg.device.data_dir)?}),
         Commands::Status => control_request(&cfg, "status").await?,
         Commands::Info => control_request(&cfg, "info").await?,

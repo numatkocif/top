@@ -1,3 +1,7 @@
+# Manual enrollment for a node using a private CA and an existing registration key.
+# For a compatible node with public TLS and open enrollment, use:
+#   sudo ./top-relay run NODE_HOST:18888
+
 [node]
 address = "proxy.example.net:18888"
 server_name = "proxy.example.net"

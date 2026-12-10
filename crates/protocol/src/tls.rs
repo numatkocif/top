@@ -45,6 +45,10 @@ pub fn client_quic(ca_path: &Path) -> anyhow::Result<quinn::ClientConfig> {
     for certificate in read_certificates(ca_path)? {
         ca.add(certificate)?;
     }
+    client_quic_with_roots(ca)
+}
+
+pub fn client_quic_with_roots(ca: RootCertStore) -> anyhow::Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(ca)

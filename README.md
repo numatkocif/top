@@ -1,23 +1,51 @@
 # top-relay
 
-`top-relay` is the Linux x86_64 egress Agent for the distributed SOCKS5 proxy. It connects to one authorized node using QUIC/TLS and forwards node-approved sessions through the device's network. It runs under a dedicated non-root account.
+`top-relay` connects an authorized Linux x86_64 exit device to a node using outbound QUIC over UDP and forwards authenticated SOCKS5 traffic through the device.
 
-Download `top-relay-linux-x86_64-musl` and `SHA256SUMS` from the 1.1.0 release. Keep both files in the same directory and run `sha256sum -c SHA256SUMS` before installation. You can also build the standalone source below. [1.1.0 release](https://github.com/numatkocif/top/releases/tag/v1.1.0)
+## Install from a release
 
-The `proxy-agent` 1.0.0 release remains available for historical reference. [1.0.0 release](https://github.com/numatkocif/top/releases/tag/v1.0.0)
+Download `top-relay-linux-x86_64-musl` and `SHA256SUMS` into the same directory. [GitHub Releases](https://github.com/numatkocif/top/releases)
+
+```sh
+sha256sum -c SHA256SUMS
+chmod +x top-relay-linux-x86_64-musl
+sudo ./top-relay-linux-x86_64-musl run NODE_HOST:18888
+```
+
+Replace `NODE_HOST` with the host name or IP address of your node. For IPv6, use `[IPv6]:18888`. The node must support open enrollment and present a publicly trusted QUIC certificate for the exact name or IP used in the command. The exit device needs outbound access to that node's configured UDP port.
+
+The command installs `top-relay.service` and enables it at boot. The dedicated `top-relay` user runs the relay. The system service keeps running when the terminal closes, retries disconnected tunnels, and restarts after a process failure. The UUID and automatically created enrollment secret stay in `/opt/top-relay/data`. Protect that directory and preserve it when updating the binary.
+
+```sh
+sudo /opt/top-relay/top-relay status
+sudo journalctl -u top-relay.service -n 50
+sudo systemctl stop top-relay.service
+sudo systemctl start top-relay.service
+```
+
+`stop` stops the current service. Use `sudo systemctl disable --now top-relay.service` to keep it stopped after a reboot. Run the installation command with a verified new binary to update the service in place.
+
+## Manually configured nodes
+
+For private-CA deployments using a preissued registration key, create a dedicated non-login `top-relay` account, install the root-owned executable at `/opt/top-relay/top-relay`, and prepare a service-owned mode-0700 data directory at `/opt/top-relay/data`. Copy the [example configuration](config/agent.example.toml) to `/opt/top-relay/config.toml`. Set the authorized node address and TLS name and install its CA at the configured path. Store the registration key in a service-owned mode-0600 file.
+
+```sh
+sudo -u top-relay /opt/top-relay/top-relay --config /opt/top-relay/config.toml config check
+sudo -u top-relay /opt/top-relay/top-relay --config /opt/top-relay/config.toml run
+```
+
+Set the same explicit configuration path in the supplied [systemd unit](systemd/top-relay.service) for a manually configured service. Signed upgrades require a protected root-owned launcher and a configured Ed25519 trust key. Keep the device UUID and enrollment state private and intact during migration.
 
 ## Build
 
-The checkout contains the Agent and its shared wire crate. The pinned Rust toolchain and Cargo.lock define the build.
-
 ```sh
-git clone --branch v1.1.0 https://github.com/numatkocif/top.git top-relay
+git clone --branch v1.2.0 https://github.com/numatkocif/top.git top-relay
 cd top-relay
 cargo build --locked --release -p top-relay
 cargo test --locked --workspace
 ```
 
-For a static Linux build, install a C compiler and musl development tools, then use the musl target.
+For a static Linux build, install a C compiler and musl development tools.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
@@ -26,18 +54,4 @@ CC_x86_64_unknown_linux_musl=musl-gcc \
 cargo build --locked --release --target x86_64-unknown-linux-musl -p top-relay
 ```
 
-The static Linux build produces `target/x86_64-unknown-linux-musl/release/top-relay`. Confirm system DNS on the target system.
-
-## Install and operate
-
-1. Create the system user and group `top-relay` with a shell of `/usr/sbin/nologin`. Create `/opt/top-relay` as root and install the executable as `/opt/top-relay/top-relay`, owned by root with mode 0755. Keep the system `top` command at its operating-system path.
-2. Create `/opt/top-relay/data` owned by `top-relay` with mode 0700. Copy `config/agent.example.toml` to `/opt/top-relay/config.toml`, owned by root and readable by the service account. Set the authorized node address and TLS name. Install the node CA at the path in the configuration. Put the registration key at its configured path, owned by `top-relay` with mode 0600.
-3. Check the configuration as the service user with `sudo -u top-relay /opt/top-relay/top-relay config check`. Use `sudo -u top-relay /opt/top-relay/top-relay run` for a foreground session, or copy `systemd/top-relay.service` to `/etc/systemd/system/`, run `sudo systemctl daemon-reload`, then `sudo systemctl enable --now top-relay.service`.
-4. Inspect `journalctl -u top-relay.service` and run `/opt/top-relay/top-relay status` or `/opt/top-relay/top-relay doctor` as the service user. Run `/opt/top-relay/top-relay reconnect` as that user for an authorized reconnect.
-5. Use `sudo systemctl stop top-relay.service` for a planned stop. For a deliberate uninstall, disable the dedicated service, confirm the paths, then remove its unit and files under `/opt/top-relay`. Keep the data directory during normal restarts and upgrades. A fresh installation with an empty data directory generates a new UUID.
-
-Signed upgrades use a protected root-owned launcher and trusted Ed25519 public key. For a manual migration from `proxy-agent` 1.0.0, stop and disable the old `proxy-agent.service` first. Back up the old installation, copy its private data into the new service state directory, and update ownership and the absolute paths in the configuration. Keep the existing `device-id` file to preserve registration. If a signed 1.0.0 worker is active, archive the old `data/releases` directory with the backup before starting the new launcher so it starts the installed 1.1.0 executable. Confirm the same UUID and the new version after registration.
-
-The connection options control handshake, heartbeat, target-connect and idle timers. The policy controls blocked ports and specific authorized destination exceptions. Optional HTTPS probe endpoints observe egress per address family. See the sample for defaults.
-
-SOCKS5 client credentials and UDP behavior are documented in [Protocol](docs/protocol.md). Run the Agent only on an authorized device. Preserve default target checks and verify the allowed scope. Report security issues through the deployment owner's approved channel.
+The static binary is `target/x86_64-unknown-linux-musl/release/top-relay`. See [Protocol](docs/protocol.md) for wire and SOCKS5 details.

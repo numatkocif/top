@@ -3,7 +3,7 @@ use proxy_protocol::Policy;
 use serde::Deserialize;
 use std::{
     fs,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -53,8 +53,58 @@ pub struct Upgrade {
 pub struct Node {
     pub address: String,
     pub server_name: String,
-    pub ca_file: PathBuf,
-    pub registration_key_file: PathBuf,
+    pub ca_file: Option<PathBuf>,
+    pub registration_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub open_enrollment: bool,
+}
+
+pub const INSTALL_DIR: &str = "/opt/top-relay";
+pub const MANAGED_CONFIG: &str = "/opt/top-relay/managed.toml";
+pub const LEGACY_CONFIG: &str = "/opt/top-relay/config.toml";
+pub const MANAGED_DATA: &str = "/opt/top-relay/data";
+
+fn enrollment_endpoint(endpoint: &str) -> Result<(String, String)> {
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .context("expected host:port or [IPv6]:port for node endpoint")?;
+    let port: u16 = port.parse().context("invalid node port")?;
+    ensure!(port != 0, "invalid node port");
+    if let Some(host) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        let ip: Ipv6Addr = host.parse().context("invalid node IPv6 address")?;
+        ensure!(!ip.is_unspecified(), "unspecified node IPv6 address");
+        return Ok((format!("[{ip}]:{port}"), ip.to_string()));
+    }
+    ensure!(
+        !host.contains(':'),
+        "IPv6 node addresses must be in brackets"
+    );
+    let name = rustls::pki_types::ServerName::try_from(host).context("invalid node host")?;
+    ensure!(
+        !matches!(name, rustls::pki_types::ServerName::IpAddress(ip)
+            if IpAddr::from(ip).is_unspecified()),
+        "unspecified node IP address"
+    );
+    let host = host.to_ascii_lowercase();
+    Ok((format!("{host}:{port}"), host))
+}
+
+pub fn managed_config(endpoint: &str) -> Result<String> {
+    let (address, server_name) = enrollment_endpoint(endpoint)?;
+    Ok(format!(
+        "[node]\naddress = {address:?}\nserver_name = {server_name:?}\nopen_enrollment = true\n\n[device]\ndata_dir = {MANAGED_DATA:?}\n"
+    ))
+}
+
+pub fn default_config_path() -> &'static Path {
+    if fs::symlink_metadata(MANAGED_CONFIG).is_ok() {
+        Path::new(MANAGED_CONFIG)
+    } else {
+        Path::new(LEGACY_CONFIG)
+    }
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -132,8 +182,9 @@ impl Config {
         let mut cfg: Self =
             toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid relay configuration"))?;
         let parent = path.parent().unwrap_or(Path::new("."));
-        cfg.node.ca_file = parent.join(&cfg.node.ca_file);
-        cfg.node.registration_key_file = parent.join(&cfg.node.registration_key_file);
+        cfg.node.ca_file = cfg.node.ca_file.map(|path| parent.join(path));
+        cfg.node.registration_key_file =
+            cfg.node.registration_key_file.map(|path| parent.join(path));
         cfg.device.data_dir = parent.join(&cfg.device.data_dir);
         cfg.probe.ca_file = cfg.probe.ca_file.as_ref().map(|p| parent.join(p));
         cfg.upgrade.public_key_file = cfg.upgrade.public_key_file.as_ref().map(|p| parent.join(p));
@@ -158,6 +209,20 @@ impl Config {
         );
         rustls::pki_types::ServerName::try_from(node.server_name.as_str())
             .context("invalid TLS server name")?;
+        if node.open_enrollment {
+            let (_, server_name) = enrollment_endpoint(&node.address)?;
+            ensure!(
+                node.ca_file.is_none()
+                    && node.registration_key_file.is_none()
+                    && node.server_name == server_name,
+                "open enrollment requires public TLS for the exact node endpoint"
+            );
+        } else {
+            ensure!(
+                node.ca_file.is_some() && node.registration_key_file.is_some(),
+                "configured enrollment requires a CA and registration key file"
+            );
+        }
         ensure!(
             (1..=10_000).contains(&self.limits.sessions) && (1..=256).contains(&self.limits.dns),
             "invalid resource limits"
@@ -211,13 +276,26 @@ impl Config {
     }
 
     pub fn registration_key(&self) -> Result<String> {
-        let raw = crate::identity::private_file(&self.node.registration_key_file, 1024)?;
+        let Some(registration_key_file) = &self.node.registration_key_file else {
+            return crate::identity::open_registration_key(&self.device.data_dir);
+        };
+        let raw = crate::identity::private_file(registration_key_file, 1024)?;
         let key = raw.trim_end_matches(['\r', '\n']);
         ensure!(
             (32..=512).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()),
             "invalid registration key file"
         );
         Ok(key.to_owned())
+    }
+
+    pub fn client_quic(&self) -> Result<quinn::ClientConfig> {
+        if let Some(ca_file) = &self.node.ca_file {
+            return proxy_protocol::client_quic(ca_file);
+        }
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        proxy_protocol::client_quic_with_roots(roots)
     }
 }
 
@@ -255,5 +333,42 @@ pub fn local_ips() -> std::io::Result<Vec<IpAddr>> {
         }
         libc::freeifaddrs(head);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_endpoints_set_matching_certificate_identity() {
+        for (input, address, server_name) in [
+            ("192.0.2.1:18888", "192.0.2.1:18888", "192.0.2.1"),
+            ("node.example:18888", "node.example:18888", "node.example"),
+            ("[2001:db8::1]:18888", "[2001:db8::1]:18888", "2001:db8::1"),
+        ] {
+            let generated = managed_config(input).unwrap();
+            let config: Config = toml::from_str(&generated).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.node.address, address);
+            assert_eq!(config.node.server_name, server_name);
+            assert!(config.node.open_enrollment);
+            assert!(config.node.ca_file.is_none());
+        }
+    }
+
+    #[test]
+    fn managed_endpoints_reject_invalid_or_ambiguous_values() {
+        for endpoint in [
+            "192.0.2.1",
+            "192.0.2.1:0",
+            "192.0.2.1:65536",
+            "[node.example]:18888",
+            "2001:db8::1:18888",
+            "https://node.example:18888",
+            "node.example:18888\n",
+        ] {
+            assert!(managed_config(endpoint).is_err(), "accepted {endpoint:?}");
+        }
     }
 }

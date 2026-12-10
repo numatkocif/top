@@ -4,6 +4,8 @@ The node handles RFC 1928 SOCKS5 on TCP/UDP 1888 by default. Username/password n
 
 The device transport uses QUIC/TLS with ALPN `proxy-v1`. The `top-relay` Agent uses wire protocol version 1, including with nodes from version 1.0.0. The Agent validates the trust root and configured certificate name and opens a bidirectional control stream. A versioned register message carries a device UUID, key, version, OS, host label and capabilities. The node returns the active generation and a random probe challenge after successful registration. A replacement Agent tunnel with the same UUID fences off the previous generation.
 
+With `allow_open_registration = true`, the node accepts registration with a relay-generated credential in `registration_key`. The value is `open-v1:` followed by 64 hexadecimal characters representing 32 random bytes. The first successful registration associates the UUID with the SHA-256 verifier of these bytes. Later connections for this UUID require the same credential for as long as the device record exists. Legacy shared-key registrations use UUIDs without a relay verifier. Register messages keep the existing V1 format. The node defaults to shared-key registration.
+
 ## Encoding
 
 Control and stream setup messages are serde externally tagged snake-case JSON with a four-byte big-endian payload length. Unit variants use JSON strings. The maximum payload size is 65,536 bytes. The source types and golden V1 vectors are in the shared protocol crate.
