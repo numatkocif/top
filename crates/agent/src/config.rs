@@ -127,10 +127,10 @@ impl Default for Probe {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path).context("read Agent configuration")?;
+        let raw = fs::read_to_string(path).context("read relay configuration")?;
         // A TOML decoder error can include raw input lines. Never log the input.
         let mut cfg: Self =
-            toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid Agent configuration"))?;
+            toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid relay configuration"))?;
         let parent = path.parent().unwrap_or(Path::new("."));
         cfg.node.ca_file = parent.join(&cfg.node.ca_file);
         cfg.node.registration_key_file = parent.join(&cfg.node.registration_key_file);

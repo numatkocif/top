@@ -1,11 +1,11 @@
 [node]
 address = "proxy.example.net:18888"
 server_name = "proxy.example.net"
-ca_file = "/opt/proxy-agent/tls/node-ca.pem"
-registration_key_file = "/opt/proxy-agent/data/registration.secret"
+ca_file = "/opt/top-relay/tls/node-ca.pem"
+registration_key_file = "/opt/top-relay/data/registration.secret"
 
 [device]
-data_dir = "/opt/proxy-agent/data"
+data_dir = "/opt/top-relay/data"
 
 [network]
 # Capabilities are detected locally by default.
@@ -31,7 +31,7 @@ blocked_addresses = []
 [probe]
 # ipv4_url = "https://ip4.example.net/v1/ip"
 # ipv6_url = "https://ip6.example.net/v1/ip"
-# ca_file = "/opt/proxy-agent/tls/probe-ca.pem"
+# ca_file = "/opt/top-relay/tls/probe-ca.pem"
 interval_seconds = 60
 
 [logging]
@@ -39,4 +39,4 @@ level = "info"
 
 # Enable signed upgrades only with the stable root-owned installation.
 # [upgrade]
-# public_key_file = "/opt/proxy-agent/trust/agent-release.pub"
+# public_key_file = "/opt/top-relay/trust/agent-release.pub"

@@ -1,15 +1,15 @@
 [Unit]
-Description=proxy-agent
+Description=top-relay (authorized device egress agent)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=proxy-agent
-Group=proxy-agent
-WorkingDirectory=/opt/proxy-agent
-ExecStart=/opt/proxy-agent/proxy-agent --config /opt/proxy-agent/config.toml run
+User=top-relay
+Group=top-relay
+WorkingDirectory=/opt/top-relay
+ExecStart=/opt/top-relay/top-relay --config /opt/top-relay/config.toml run
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
@@ -23,7 +23,7 @@ ProtectControlGroups=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 RestrictSUIDSGID=true
-ReadWritePaths=/opt/proxy-agent/data
+ReadWritePaths=/opt/top-relay/data
 Environment=RUST_LOG=info
 
 [Install]

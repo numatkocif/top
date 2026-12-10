@@ -1,12 +1,12 @@
 [package]
-name = "proxy-agent"
-version.workspace = true
+name = "top-relay"
+version = "1.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "proxy-agent"
+name = "top-relay"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,13 +1,16 @@
 //! Only the fixed, administrator-installed launcher chooses a worker executable.
 use crate::{config::Config, identity};
 use anyhow::{Context, Result, ensure};
-use proxy_protocol::{Control, ReleaseManifest, UpgradeOutcome, write_frame};
+use proxy_protocol::{
+    Control, LEGACY_RELAY_PROGRAM, RELAY_PROGRAM, ReleaseManifest, UpgradeOutcome, write_frame,
+};
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{ErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -86,12 +89,13 @@ pub fn public_key(cfg: &Config) -> Result<[u8; 32]> {
 fn releases(cfg: &Config) -> PathBuf {
     cfg.device.data_dir.join("releases")
 }
-fn image(dir: &Path, signed: &Signed) -> Result<PathBuf> {
+fn release_digest(signed: &Signed) -> Result<String> {
     signed.manifest.validate()?;
-    Ok(dir.join(format!(
-        "proxy-agent-{}",
-        signed.manifest.sha256.to_ascii_lowercase()
-    )))
+    Ok(signed.manifest.sha256.to_ascii_lowercase())
+}
+
+fn legacy_image(dir: &Path, digest: &str) -> PathBuf {
+    dir.join(format!("{LEGACY_RELAY_PROGRAM}-{digest}"))
 }
 fn read(dir: &Path) -> Result<Journal> {
     match fs::symlink_metadata(dir.join("state.json")) {
@@ -154,6 +158,31 @@ fn verify_image(path: &Path, signed: &Signed, key: &[u8; 32]) -> Result<()> {
     signed.manifest.verify_sha256(&digest.finalize().into())
 }
 
+fn verified_worker(dir: &Path, signed: &Signed, key: &[u8; 32]) -> Result<PathBuf> {
+    let digest = release_digest(signed)?;
+    let release_dir = dir.join(&digest);
+    let executable = release_dir.join(RELAY_PROGRAM);
+    let missing = match fs::symlink_metadata(&executable) {
+        Ok(_) => false,
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Err(err) => return Err(err.into()),
+    };
+    if missing && signed.manifest.program == LEGACY_RELAY_PROGRAM {
+        // A prior launcher may still need the flat file. Link its verified bytes
+        // under the current executable name without changing the signed journal.
+        let legacy = legacy_image(dir, &digest);
+        verify_image(&legacy, signed, key)?;
+        identity::ensure_directory(&release_dir)?;
+        fs::hard_link(legacy, &executable)?;
+        File::open(&release_dir)?.sync_all()?;
+        File::open(dir)?.sync_all()?;
+    } else {
+        identity::ensure_directory(&release_dir)?;
+    }
+    verify_image(&executable, signed, key)?;
+    Ok(executable)
+}
+
 async fn stage(cfg: &Config, job_id: Uuid, signed: Signed, recv: &mut RecvStream) -> Result<()> {
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -200,7 +229,16 @@ async fn stage(cfg: &Config, job_id: Uuid, signed: Signed, recv: &mut RecvStream
         Ok((staged, signed))
     })
     .await??;
-    staged.persist(image(&dir, &signed)?)?;
+    let digest = release_digest(&signed)?;
+    if signed.manifest.program == LEGACY_RELAY_PROGRAM {
+        // Bridge jobs still work with the previous administrator-installed launcher.
+        staged.persist(legacy_image(&dir, &digest))?;
+    } else {
+        let release_dir = dir.join(digest);
+        identity::ensure_directory(&release_dir)?;
+        staged.persist(release_dir.join(RELAY_PROGRAM))?;
+        File::open(&release_dir)?.sync_all()?;
+    }
     update(&dir, |j| {
         ensure!(j.pending.is_none(), "another upgrade is pending");
         j.pending = Some(Pending {
@@ -301,25 +339,50 @@ fn cleanup(dir: &Path) -> Result<()> {
     ]
     .into_iter()
     .flatten()
-    .map(|s| image(dir, s))
+    .map(release_digest)
     .collect::<Result<Vec<_>>>()?;
     let mut files = Vec::new();
+    let legacy_prefix = format!("{LEGACY_RELAY_PROGRAM}-");
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .and_then(|s| s.strip_prefix("proxy-agent-"))
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            && entry.file_type()?.is_file()
+        let Some(name) = name.to_str() else { continue };
+        let kind = entry.file_type()?;
+        let (digest, path) = if kind.is_dir() {
+            (name, entry.path().join(RELAY_PROGRAM))
+        } else if kind.is_file()
+            && let Some(digest) = name.strip_prefix(&legacy_prefix)
         {
-            files.push((entry.metadata()?.modified()?, entry.path()));
+            (digest, entry.path())
+        } else {
+            continue;
+        };
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                files.push((meta.modified()?, digest.to_ascii_lowercase(), path));
+            }
+            Ok(_) => (),
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
         }
     }
     files.sort_by(|a, b| b.cmp(a));
-    for (_, path) in files.into_iter().skip(5) {
-        if !protected.contains(&path) {
-            fs::remove_file(path)?;
+    let mut newest = HashSet::new();
+    for (_, digest, path) in files {
+        if newest.len() < 5 {
+            newest.insert(digest);
+        } else if !newest.contains(&digest) && !protected.contains(&digest) {
+            fs::remove_file(&path)?;
+            if let Some(parent) = path.parent()
+                && parent != dir
+                && let Err(err) = fs::remove_dir(parent)
+                && err.kind() != ErrorKind::DirectoryNotEmpty
+            {
+                return Err(err.into());
+            }
         }
     }
     Ok(())
@@ -335,7 +398,7 @@ async fn terminate(child: &mut Child) {
 pub async fn supervise(cfg: Config, path: PathBuf) -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
-        "run the Agent as a non-root user"
+        "run the relay as a non-root user"
     );
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -366,15 +429,14 @@ pub async fn supervise(cfg: Config, path: PathBuf) -> Result<()> {
         let candidate = journal.pending.as_ref();
         let selected = candidate.map(|p| &p.release).or(journal.active.as_ref());
         let executable = if let Some(signed) = selected {
-            let exe = image(&dir, signed)?;
-            if let Err(err) = verify_image(&exe, signed, &key) {
-                if candidate.is_some() {
+            match verified_worker(&dir, signed, &key) {
+                Ok(exe) => exe,
+                Err(_) if candidate.is_some() => {
                     settle(&dir, false, "candidate verification failed; rolled back")?;
                     continue;
                 }
-                return Err(err.context("active release verification failed"));
+                Err(err) => return Err(err.context("active release verification failed")),
             }
-            exe
         } else {
             base.clone()
         };
@@ -426,7 +488,7 @@ pub async fn supervise(cfg: Config, path: PathBuf) -> Result<()> {
                     let status=status?;
                     if testing {settle(&dir,false,"candidate exited before registering; rolled back")?;break;}
                     if read(&dir)?.pending.is_some() {break;}
-                    ensure!(status.success(),"Agent worker exited unsuccessfully");
+                    ensure!(status.success(),"relay worker exited unsuccessfully");
                     return Ok(());
                 }
                 _ = tokio::time::sleep_until(deadline), if testing => {
@@ -456,7 +518,7 @@ mod tests {
 
     fn release(data: &[u8], key: &SigningKey) -> Signed {
         let manifest = ReleaseManifest {
-            program: "proxy-agent".into(),
+            program: RELAY_PROGRAM.into(),
             platform: "x86_64-linux".into(),
             version: "1.2.3".into(),
             size: data.len() as u64,

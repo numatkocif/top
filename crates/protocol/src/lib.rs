@@ -4,7 +4,7 @@ mod tls;
 mod wire;
 
 pub use policy::{Policy, Target, canonical};
-pub use release::{ReleaseManifest, UpgradeOutcome};
+pub use release::{LEGACY_RELAY_PROGRAM, RELAY_PROGRAM, ReleaseManifest, UpgradeOutcome};
 pub use tls::{client_quic, read_certificates, read_private_key, server_quic, server_tls};
 pub use wire::{
     ALPN, Control, Datagram, MAX_CONTROL_FRAME, PROTOCOL_VERSION, ProbeObservation, Register,

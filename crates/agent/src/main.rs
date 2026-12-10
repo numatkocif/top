@@ -40,12 +40,12 @@ fn set_log_level(cfg: &Config) -> Result<()> {
 
 #[derive(Parser)]
 #[command(
-    name = "proxy-agent",
+    name = proxy_protocol::RELAY_PROGRAM,
     version,
-    about = "Authorized device egress agent"
+    about = "Authorized device egress relay"
 )]
 struct Args {
-    #[arg(long, global = true, default_value = "/opt/proxy-agent/config.toml")]
+    #[arg(long, global = true, default_value = "/opt/top-relay/config.toml")]
     config: PathBuf,
     #[arg(long, global = true)]
     json: bool,
@@ -55,7 +55,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the authenticated Agent in the foreground.
+    /// Run the authenticated relay in the foreground.
     Run,
     #[command(hide = true)]
     Worker,
@@ -102,7 +102,7 @@ pub(crate) fn add_counter(counter: &AtomicU64, bytes: u64) {
         })
         .expect("counter update always succeeds");
     if previous != u64::MAX && previous.checked_add(bytes).is_none() {
-        tracing::error!("Agent diagnostic counter saturated");
+        tracing::error!("relay diagnostic counter saturated");
     }
 }
 
@@ -230,7 +230,7 @@ async fn control_request(cfg: &Config, action: &str) -> Result<Value> {
     timeout(Duration::from_secs(10), async {
         let mut socket = UnixStream::connect(cfg.device.data_dir.join("control.sock"))
             .await
-            .context("connect Agent local control socket")?;
+            .context("connect relay local control socket")?;
         proxy_protocol::write_frame(&mut socket, &action).await?;
         let response: Value = proxy_protocol::read_frame(&mut socket).await?;
         ensure!(
@@ -246,7 +246,7 @@ async fn control_request(cfg: &Config, action: &str) -> Result<Value> {
 async fn serve(config: Config, path: PathBuf) -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
-        "run the Agent under a dedicated non-root account"
+        "run the relay under a dedicated non-root account"
     );
     validate_assets(&config)?;
     let id = identity::device_id(&config.device.data_dir)?;
@@ -257,7 +257,7 @@ async fn serve(config: Config, path: PathBuf) -> Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(config.device.data_dir.join("agent.lock"))?;
-    lock.try_lock().context("acquire exclusive Agent lock")?;
+    lock.try_lock().context("acquire exclusive relay lock")?;
     let control_path = config.device.data_dir.join("control.sock");
     match fs::symlink_metadata(&control_path) {
         Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&control_path)?,

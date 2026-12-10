@@ -263,7 +263,7 @@ pub async fn run(state: Arc<State>, mut reconnect: watch::Receiver<u64>) {
                 status.peer = Some(link.conn.remote_address());
             }
             crate::add_counter(&state.registrations, 1);
-            tracing::info!("agent registered");
+            tracing::info!("relay registered");
             let conn = link.conn.clone();
             tokio::select! {
                 _ = online(link,state.clone(),dns.clone()) => (),
@@ -398,7 +398,7 @@ mod tests {
             let _ = agent.await;
         })
         .await
-        .expect("Agent reconnected within the backoff deadline");
+        .expect("relay reconnected within the backoff deadline");
     }
 
     #[tokio::test]

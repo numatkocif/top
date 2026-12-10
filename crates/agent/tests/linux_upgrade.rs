@@ -5,9 +5,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 use proxy_protocol::{
-    Control, ReleaseManifest, SessionRequest, UpgradeOutcome, read_frame, server_quic, write_frame,
+    Control, LEGACY_RELAY_PROGRAM, RELAY_PROGRAM, ReleaseManifest, SessionRequest, UpgradeOutcome,
+    read_frame, server_quic, write_frame,
 };
 use quinn::{Connection, Endpoint};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -15,7 +17,7 @@ use std::{
     path::Path,
     time::Duration,
 };
-use tokio::{process::Command, sync::mpsc, time::timeout};
+use tokio::{net::UnixStream, process::Command, sync::mpsc, time::timeout};
 use uuid::Uuid;
 
 enum Event {
@@ -77,11 +79,12 @@ async fn send_image(
     conn: &Connection,
     bytes: &[u8],
     version: &str,
+    program: &str,
     signer: &SigningKey,
 ) -> Result<Uuid> {
     let job_id = Uuid::new_v4();
     let manifest = ReleaseManifest {
-        program: "proxy-agent".into(),
+        program: program.into(),
         platform: "x86_64-linux".into(),
         version: version.into(),
         size: bytes.len() as u64,
@@ -137,8 +140,27 @@ async fn finish_job(
     }
 }
 
+async fn check_worker(data: &Path, executable: &Path) -> Result<()> {
+    let mut socket = UnixStream::connect(data.join("control.sock")).await?;
+    write_frame(&mut socket, &"status").await?;
+    let status: Value = read_frame(&mut socket).await?;
+    let pid = status["data"]["pid"]
+        .as_u64()
+        .context("missing worker PID")?;
+    let proc_path = Path::new("/proc").join(pid.to_string());
+    ensure!(
+        fs::read_to_string(proc_path.join("comm"))?.trim_end() == "top-relay",
+        "worker process name does not match the installed product"
+    );
+    ensure!(
+        fs::read_link(proc_path.join("exe"))? == executable,
+        "worker executable does not match the selected release"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires explicit isolated Linux root execution and a compiled proxy-agent"]
+#[ignore = "requires explicit isolated Linux root execution and a compiled top-relay"]
 async fn live_signed_replacement_and_failed_health_rollback() -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
@@ -146,14 +168,14 @@ async fn live_signed_replacement_and_failed_health_rollback() -> Result<()> {
     );
     timeout(Duration::from_secs(110), async {
         let temp = tempfile::Builder::new()
-            .prefix("proxy-agent-upgrade-test-")
+            .prefix("top-relay-upgrade-test-")
             .tempdir_in("/opt")?;
         let root = temp.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
-        let source = std::env::var_os("PROXY_AGENT_BINARY")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_proxy-agent").into());
+        let source = std::env::var_os("TOP_RELAY_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_top-relay").into());
         let bytes = fs::read(source)?;
-        let installed = root.join("proxy-agent");
+        let installed = root.join(RELAY_PROGRAM);
         fs::write(&installed, &bytes)?;
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755))?;
         let data = root.join("data");
@@ -219,10 +241,38 @@ public_key_file="release.pub"
             else {
                 bail!("expected registration")
             };
-            let first = send_image(&conn, &bytes, &version, &signer).await?;
-            let promoted = finish_job(&mut rx, first, id, &version, true).await?;
-            let second = send_image(&promoted, &bytes, "0.0.0-health-mismatch", &signer).await?;
-            finish_job(&mut rx, second, id, &version, false).await?;
+            check_worker(&data, &installed).await?;
+            let legacy = send_image(&conn, &bytes, &version, LEGACY_RELAY_PROGRAM, &signer).await?;
+            let migrated = finish_job(&mut rx, legacy, id, &version, true).await?;
+            let releases = data.join("releases");
+            let legacy_digest = hex::encode(Sha256::digest(&bytes));
+            ensure!(
+                releases
+                    .join(format!("{LEGACY_RELAY_PROGRAM}-{legacy_digest}"))
+                    .is_file(),
+                "legacy bridge file is unavailable to the old launcher"
+            );
+            check_worker(&data, &releases.join(legacy_digest).join("top-relay")).await?;
+
+            // ELF allows trailing bytes, so this creates a distinct signed image of the same version.
+            let mut next_image = bytes.clone();
+            next_image.extend_from_slice(b"top-relay upgrade test");
+            let next = send_image(&migrated, &next_image, &version, RELAY_PROGRAM, &signer).await?;
+            let promoted = finish_job(&mut rx, next, id, &version, true).await?;
+            let next_digest = hex::encode(Sha256::digest(&next_image));
+            let promoted_path = releases.join(next_digest).join("top-relay");
+            check_worker(&data, &promoted_path).await?;
+
+            let broken = send_image(
+                &promoted,
+                &bytes,
+                "0.0.0-health-mismatch",
+                RELAY_PROGRAM,
+                &signer,
+            )
+            .await?;
+            finish_job(&mut rx, broken, id, &version, false).await?;
+            check_worker(&data, &promoted_path).await?;
             let pid = child.id().context("launcher stopped")?;
             ensure!(
                 unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0,
