@@ -61,6 +61,33 @@ to retain the device identity. For a manually enrolled private-CA node, see the
 [configuration example](config/agent.example.toml). Start it as the relay user
 with `./top-relay --config /path/to/config.toml run`.
 
+### Alpine Linux x86_64
+
+Use the static musl executable from [Download and verify](#download-and-verify).
+Enrollment was verified on Alpine 3.22.8 x86_64 with the v2.0.0 release. On a
+minimal image, install the HTTPS certificate bundle and diagnostic client with
+`apk` if you need them for downloads or troubleshooting.
+
+```sh
+apk add --no-cache ca-certificates curl
+```
+
+Start the downloaded executable in the background.
+
+```sh
+nohup ./top-relay run 'wss://n.toptwo.online/relay' >> top-relay.log 2>&1 </dev/null &
+```
+
+If the Alpine device reaches the node through an HTTP CONNECT proxy, use its
+proxy address in the startup command.
+
+```sh
+nohup ./top-relay run 'wss://n.toptwo.online/relay' --proxy='http://127.0.0.1:18080' >> top-relay.log 2>&1 </dev/null &
+```
+
+Run `./top-relay --json status` as the launching user. Enrollment is complete
+when `tunnel.online` is `true` and the node dashboard shows the device online.
+
 ## Build
 
 ```sh
